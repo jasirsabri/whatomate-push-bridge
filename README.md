@@ -17,7 +17,12 @@ phone has the app open — that's this service.
 
 It's deliberately kept separate from Whatomate's own `docker-compose.yml`
 rather than added to it, so there's zero risk of an issue here ever
-affecting the actual Whatomate deployment.
+affecting the actual Whatomate deployment. That said, running this on the
+*same* physical/VM server as Whatomate itself is perfectly fine — it
+talks to Whatomate over the same public URL any other client would use
+(`WHATOMATE_SERVER_URL`), not container-to-container networking, so
+there's no coupling either way. Just give it its own port/subdomain and
+its own compose stack, same as documented below.
 
 ## How it works
 
@@ -47,7 +52,27 @@ affecting the actual Whatomate deployment.
      equivalent local/in-app alert yet for a new queue item to defer to.
 4. For everything else, calls Expo's push API
    (`https://exp.host/--/api/v2/push/send`) — Expo relays it through
-   Firebase Cloud Messaging to the actual device.
+   Firebase Cloud Messaging to the actual device. This is why **no
+   Firebase project of your own is needed to self-host this service**:
+   the token registered in `/register` is an Expo push token (minted by
+   the app against its own EAS project), not a raw FCM token, so Expo's
+   infrastructure — not this service, and not you — is what actually
+   talks to Firebase. Point this at your own Whatomate instance and the
+   app's Settings at this service's URL, and that's the whole
+   dependency. (Expo's push API doesn't require proving ownership of a
+   token to send to it by default — see its "Enhanced Security" option
+   if that's a concern for your deployment. This service's own endpoints
+   below are already gated on real Whatomate auth, though, so an
+   unregistered caller can't get a token into the system this way.)
+
+## Compatibility
+
+Like the mobile app, this was verified against Whatomate's actual
+behavior (its own `/api/me`, `agent_transfer`/`new_message` WebSocket
+events) rather than assumed from docs — there's no clean version string
+to pin this against, so see the
+[main app's README](https://github.com/jasirsabri/whatomate-agent-app#compatibility--self-hosting)
+for the specific behaviors this was checked against.
 
 ## Setup
 
@@ -83,12 +108,14 @@ reach the server, etc.).
 ### 4. Put it behind Nginx with its own subdomain
 
 Same pattern as the main Whatomate deployment — a new subdomain (e.g.
-`push.consyst.biz`), reverse-proxied to `127.0.0.1:3001`, with Let's
+`push.your-domain.com`), reverse-proxied to `127.0.0.1:3001`, with Let's
 Encrypt via Certbot. This service only needs to be reachable by the
 mobile app, not the public internet at large, but a real domain + TLS is
 still the right way to expose it (same reasoning as Whatomate itself).
+Runs equally well on the same server as Whatomate itself or a separate
+one — see the note in "Why this exists" above.
 
-Once that's set up, `https://push.consyst.biz/health` should return
+Once that's set up, `https://push.your-domain.com/health` should return
 `{"status":"ok"}`.
 
 ## Storage

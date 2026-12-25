@@ -1,6 +1,12 @@
 import { config } from './config';
 import { createServer } from './server';
-import { startWhatomateSocket, NewMessagePayload, AgentTransferPayload } from './whatomateSocket';
+import {
+  startWhatomateSocket,
+  NewMessagePayload,
+  AgentTransferPayload,
+  TransferEscalationPayload,
+  TransferExpiredPayload,
+} from './whatomateSocket';
 import { getDevicesForUser, isDeviceAlive } from './db';
 import { sendPushNotifications } from './pushSender';
 import { refreshManagerCache, getTeamId, getManagerUserIds } from './team';
@@ -55,7 +61,8 @@ async function handleNewMessage(payload: NewMessagePayload): Promise<void> {
 /** The "trigger to assign someone" alert for managers — a different
  * audience and a different purpose from handleNewMessage above, not a
  * variant of it. Fires immediately (no delay) for a brand-new,
- * unassigned transfer on our own team.
+ * unassigned transfer on our own team, or in the General queue (no team
+ * at all — e.g. Technical Support), which nobody else would be told about.
  *
  * Deliberately does NOT check isDeviceAlive the way agent notifications
  * do — that check exists because the app's own local notification
@@ -79,32 +86,90 @@ async function handleAgentTransfer(payload: AgentTransferPayload): Promise<void>
     console.log('[bridge] skipping — team not yet resolved (will retry on next cache refresh)');
     return;
   }
-  if (payload.team_id !== teamId) {
+  // Absent team_id means the General queue, not another team.
+  if (payload.team_id && payload.team_id !== teamId) {
     console.log('[bridge] skipping — this transfer belongs to a different team');
     return;
   }
 
-  const managerIds = getManagerUserIds();
-  if (managerIds.length === 0) {
-    console.log('[bridge] skipping — no managers found for this team');
+  await pushQueueAlert(
+    'new-chat',
+    getManagerUserIds(),
+    payload.team_id ? 'New chat needs an agent' : 'New General queue chat',
+    contactLabel(payload)
+  );
+}
+
+function contactLabel(payload: { contact_name?: string; phone_number?: string }): string {
+  return payload.contact_name || payload.phone_number || 'New conversation';
+}
+
+/** Pushes to every device of the given users; tapping opens the Queue tab. */
+async function pushQueueAlert(
+  kind: string,
+  userIds: string[],
+  title: string,
+  body: string
+): Promise<void> {
+  const tokens = [
+    ...new Set(userIds.flatMap((id) => getDevicesForUser(id).map((d) => d.expo_push_token))),
+  ];
+  if (tokens.length === 0) {
+    console.log(
+      `[bridge] skipping ${kind} alert — no registered devices for ${userIds.length} recipient(s)`
+    );
     return;
   }
+  await sendPushNotifications(tokens, title, body, { screen: 'queue' });
+  console.log(`[bridge] sent ${kind} alert to ${tokens.length} device(s)`);
+}
 
-  const allTokens = managerIds.flatMap((id) =>
-    getDevicesForUser(id).map((d) => d.expo_push_token)
+/** Whatomate can raise level 1 and then level 2 moments later for the same
+ * transfer, which would buzz everyone twice for one waiting customer. Only
+ * the first event seen per transfer is pushed. Deduping by id rather than
+ * "level 1 only" means a level 2 still alerts if level 1 was missed while
+ * this service was disconnected. */
+const MAX_REMEMBERED_ESCALATIONS = 1000;
+const escalatedTransferIds = new Set<string>();
+
+async function handleTransferEscalation(payload: TransferEscalationPayload): Promise<void> {
+  console.log(
+    `[bridge] transfer_escalation: id=${payload.id} contact=${payload.contact_id} ` +
+      `level=${payload.escalation_level}`
   );
-  if (allTokens.length === 0) {
-    console.log('[bridge] skipping — no registered devices for any manager on this team');
+  if (escalatedTransferIds.has(payload.id)) {
+    console.log('[bridge] skipping — already alerted for this transfer');
     return;
   }
+  escalatedTransferIds.add(payload.id);
+  if (escalatedTransferIds.size > MAX_REMEMBERED_ESCALATIONS) {
+    // Sets iterate in insertion order, so this drops the oldest.
+    escalatedTransferIds.delete(escalatedTransferIds.values().next().value!);
+  }
 
-  await sendPushNotifications(
-    allTokens,
-    'New chat needs an agent',
-    payload.contact_name || payload.phone_number || 'New conversation',
-    { screen: 'queue' }
+  const waitedMs = Date.now() - Date.parse(payload.waiting_since ?? '');
+  const title =
+    waitedMs >= 60_000
+      ? `Customer waiting ${Math.floor(waitedMs / 60_000)} min`
+      : 'Customer still waiting';
+  await pushQueueAlert(
+    'escalation',
+    payload.escalation_notify_ids ?? [],
+    title,
+    contactLabel(payload)
   );
-  console.log(`[bridge] pushed new-chat alert to ${allTokens.length} manager device(s)`);
+}
+
+/** Goes to the team's managers, since this event doesn't include the SLA
+ * notify list. */
+async function handleTransferExpired(payload: TransferExpiredPayload): Promise<void> {
+  console.log(`[bridge] transfer_expired: id=${payload.id} contact=${payload.contact_id}`);
+  await pushQueueAlert(
+    'auto-close',
+    getManagerUserIds(),
+    'Chat auto-closed - please follow up',
+    contactLabel(payload)
+  );
 }
 
 startWhatomateSocket((type, payload) => {
@@ -112,6 +177,10 @@ startWhatomateSocket((type, payload) => {
     handleNewMessage(payload as NewMessagePayload);
   } else if (type === 'agent_transfer') {
     handleAgentTransfer(payload as AgentTransferPayload);
+  } else if (type === 'transfer_escalation') {
+    handleTransferEscalation(payload as TransferEscalationPayload);
+  } else if (type === 'transfer_expired') {
+    handleTransferExpired(payload as TransferExpiredPayload);
   }
 });
 

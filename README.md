@@ -38,7 +38,7 @@ its own compose stack, same as documented below.
    which of that team's members are managers (`role: 'manager'`),
    refreshed every 5 minutes so a membership change doesn't need a
    restart to take effect (`src/team.ts`).
-3. Two independent event types drive two different kinds of alert:
+3. Four event types drive the alerts:
    - **`new_message`** → the agent it's assigned to, phrased like an
      actual incoming message (same as the app's own foreground
      notification). Skipped if that agent's device has a recent
@@ -50,6 +50,20 @@ its own compose stack, same as documented below.
      Fires immediately, and — unlike the agent case — always pushes
      regardless of whether a manager's app is open, since there's no
      equivalent local/in-app alert yet for a new queue item to defer to.
+     A transfer with no `team_id` either is in the General queue (e.g.
+     Technical Support) and goes to the same managers, as "New General
+     queue chat". Transfers for any other team are ignored.
+   - **`transfer_escalation`** → the users chosen in Whatomate under
+     Settings > Chatbot > SLA > Escalation Notify Contacts, as "Customer
+     waiting N min". One alert per transfer: Whatomate can raise level 2
+     moments after level 1, so later events for the same transfer are
+     skipped (remembered in memory, so a restart resets this).
+   - **`transfer_expired`** (SLA auto-close) → every manager on the
+     configured team, as "Chat auto-closed - please follow up". The event
+     doesn't include the SLA notify list or the team.
+
+   The last two only happen when SLA tracking is enabled in Whatomate, and
+   all queue alerts open the app's Queue tab when tapped.
 4. For everything else, calls Expo's push API
    (`https://exp.host/--/api/v2/push/send`) — Expo relays it through
    Firebase Cloud Messaging to the actual device. This is why **no

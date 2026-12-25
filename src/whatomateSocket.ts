@@ -27,6 +27,29 @@ export interface AgentTransferPayload {
   status: string;
 }
 
+/** `transfer_escalation` — sent org-wide once a transfer passes the SLA
+ * escalation time without a reply. `escalation_notify_ids` are the users
+ * picked under Settings > Chatbot > SLA > Escalation Notify Contacts. */
+export interface TransferEscalationPayload {
+  id: string;
+  contact_id: string;
+  contact_name?: string;
+  phone_number?: string;
+  escalation_level: number;
+  waiting_since?: string;
+  escalation_notify_ids?: string[];
+  team_id?: string;
+}
+
+/** `transfer_expired` — sent when SLA auto-close ends a transfer. Carries
+ * no team_id and no notify ids, unlike the escalation event. */
+export interface TransferExpiredPayload {
+  id: string;
+  contact_id: string;
+  contact_name?: string;
+  phone_number?: string;
+}
+
 type MessageHandler = (type: string, payload: unknown) => void;
 
 const INITIAL_BACKOFF_MS = 1000;
@@ -51,8 +74,8 @@ function clearPingTimer(): void {
  * reconnect-with-a-fresh-token path either way.
  *
  * Forwards every event type (minus pong, handled internally) rather than
- * filtering to just new_message — index.ts routes by type, since it now
- * cares about agent_transfer events too. */
+ * filtering to just new_message — index.ts routes by type, since it also
+ * cares about the transfer events. */
 export function startWhatomateSocket(onMessage: MessageHandler): void {
   connect(onMessage);
 }
